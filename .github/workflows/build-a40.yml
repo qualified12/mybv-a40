@@ -1,0 +1,52 @@
+name: Build myBV A40 KTV APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-a40:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch bv-libs submodule
+        run: |
+          if [ ! -f libs/ffmpegDecoder/build.gradle.kts ]; then
+            rm -rf libs
+            git clone --depth 1 https://github.com/aaa1115910/bv-libs.git libs
+            rm -rf libs/.git
+          fi
+          ls -la libs
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Lite Release APK (armeabi-v7a)
+        run: ./gradlew assembleLiteRelease --no-daemon --stacktrace
+
+      - name: List built APKs
+        run: |
+          find app/build/outputs/apk -name "*.apk" -exec ls -lh {} \;
+
+      - name: Upload A40 APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mybv-a40-apk
+          path: app/build/outputs/apk/lite/release/*.apk
+          if-no-files-found: error

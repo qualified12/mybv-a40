@@ -1,0 +1,24 @@
+package dev.aaa1115910.biliapi.websocket
+
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.Test
+
+internal class LiveDataWebSocketTest {
+
+    @Test
+    fun connectLiveEvent() {
+        runBlocking {
+            val job = launch {
+                LiveDataWebSocket.connectLiveEvent(5555).collect {
+                    println(it)
+                }
+            }
+            for (i in 1..10) {
+                delay(1_000)
+            }
+            job.cancel()
+        }
+    }
+}

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <queries>
+        <package android:name="tw.com.gamer.android.animad" />
+        <!-- 新版首次启动时探测旧版 BV 是否安装，用于迁移数据 -->
+        <package android:name="dev.aaa1115910.bv" />
+        <!-- 桥接版探测 myBV 是否已安装，用于提示迁移 -->
+        <package android:name="com.github.mytv.bv" />
+    </queries>
+
+    <application
+        android:name=".BVApp"
+        android:allowBackup="true"
+        android:enableOnBackInvokedCallback="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="${appName}"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.BV"
+        tools:ignore="UnusedAttribute">
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.provider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/provider_paths" />
+        </provider>
+
+        <!-- 只读迁移通道：运行时校验调用方签名，仅同签名的 myBV 可读取 -->
+        <provider
+            android:name=".migration.LegacyMigrationProvider"
+            android:authorities="${applicationId}.migration"
+            android:exported="true"
+            android:grantUriPermissions="false"
+            android:process=":migration" />
+    </application>
+
+</manifest>
