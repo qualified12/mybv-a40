@@ -1,6 +1,7 @@
 package com.github.mytv.bv.player.impl.exo
 
 import android.content.Context
+import android.os.Build
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -37,7 +38,10 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.net.URI
+import java.security.cert.CertPathValidatorException
+import java.security.cert.CertificateException
 import java.util.Locale
+import javax.net.ssl.SSLException
 
 /** 低于该倍速不启用跳过静音：压缩音频时间轴会让作为主时钟的音频位置快进，画面跟着跳帧 */
 private const val SKIP_SILENCE_MIN_SPEED = 2.5f
@@ -54,7 +58,7 @@ private const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 2_000
 private const val TARGET_BUFFER_BYTES = 16 * 1024 * 1024
 
 /** 同一个视频最多自动切换 CDN 候选地址的次数（播放失败与频繁缓冲共用此预算） */
-private const val MAX_CDN_SWITCHES = 3
+private const val MAX_CDN_SWITCHES = 5
 
 /** BEHIND_LIVE_WINDOW 恢复的滑动窗口与限额：15 秒内最多 2 次，最小间隔 1.2 秒 */
 private const val BEHIND_LIVE_WINDOW_WINDOW_MS = 15_000L
@@ -84,6 +88,9 @@ class ExoMediaPlayer(
 
     /** 已经发生的自动切换次数，上限 [MAX_CDN_SWITCHES] */
     private var cdnSwitchCount = 0
+
+    /** 是否已为当前视频执行过 HTTPS -> HTTP 降级（兼容 Android 7.1.1 老根证书库） */
+    private var httpDowngraded = false
 
     private var cdnFailoverEnabled = options.enableCdnFailover
 
@@ -183,12 +190,61 @@ class ExoMediaPlayer(
     }
 
     private fun setCandidates(videos: List<String>, audios: List<String>) {
-        videoCandidates = videos
-        audioCandidates = audios
+        // Android 7.1.1 (API 25) 内置根证书库较旧，B 站 CDN HTTPS 常报 CertificateExpiredException；
+        // 直接使用 HTTP 媒体流（network_security_config 已允许明文）避免每次等待 4 秒握手超时。
+        val preferHttpCdn = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
+        videoCandidates = if (preferHttpCdn) videos.map { it.toHttpIfBiliCdn() } else videos
+        audioCandidates = if (preferHttpCdn) audios.map { it.toHttpIfBiliCdn() } else audios
+        httpDowngraded = preferHttpCdn
         candidateIndex = 0
         cdnSwitchCount = 0
         bufferingDetector.reset()
         mMediaSource = buildMediaSource()
+    }
+
+    private fun String.toHttpIfBiliCdn(): String {
+        if (!startsWith("https://", ignoreCase = true)) return this
+        val host = runCatching { URI(this).host?.lowercase(Locale.US) }.getOrNull() ?: return this
+        return if (host.endsWith("bilivideo.com") || host.endsWith("bilivideo.cn") || host.endsWith("hdslb.com")) {
+            "http://" + substring(8)
+        } else {
+            this
+        }
+    }
+
+    private fun hasSslHandshakeCause(error: Throwable?): Boolean {
+        var cur = error
+        var depth = 0
+        while (cur != null && depth < 12) {
+            if (cur is SSLException || cur is CertificateException || cur is CertPathValidatorException) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun tryDowngradeToHttp(error: Throwable): Boolean {
+        if (httpDowngraded) return false
+        val player = mPlayer ?: return false
+        val newVideos = videoCandidates.map { it.toHttpIfBiliCdn() }
+        val newAudios = audioCandidates.map { it.toHttpIfBiliCdn() }
+        if (newVideos == videoCandidates && newAudios == audioCandidates) return false
+        httpDowngraded = true
+        videoCandidates = newVideos
+        audioCandidates = newAudios
+        val position = player.currentPosition
+        val wasPlaying = player.playWhenReady
+        val source = runCatching { buildMediaSource() }.getOrNull() ?: return false
+        logger.warn(error) { "HTTPS 证书校验失败，自动降级为 HTTP 重试 CDN" }
+        mMediaSource = source
+        player.setMediaSource(source)
+        player.prepare()
+        if (position > 0L) player.seekTo(position)
+        if (wasPlaying) player.play()
+        bufferingDetector.reset()
+        return true
     }
 
     private fun buildMediaSource(): MediaSource? {
@@ -343,6 +399,7 @@ class ExoMediaPlayer(
      */
     private fun trySwitchToNextCdn(reason: String): Boolean {
         if (!cdnFailoverEnabled) return false
+        val player = mPlayer ?: return false
         if (cdnSwitchCount >= MAX_CDN_SWITCHES) {
             logger.warn { "CDN $reason：已达到最大切换次数（$MAX_CDN_SWITCHES），不再切换" }
             return false
@@ -351,8 +408,8 @@ class ExoMediaPlayer(
         if (candidateIndex >= maxIndex) return false
 
         val fromHost = currentVideoHost()
-        val position = mPlayer?.currentPosition ?: 0L
-        val wasPlaying = mPlayer?.playWhenReady == true
+        val position = player.currentPosition
+        val wasPlaying = player.playWhenReady
         val source = runCatching {
             candidateIndex++
             buildMediaSource()
@@ -363,10 +420,10 @@ class ExoMediaPlayer(
         }
         cdnSwitchCount++
         mMediaSource = source
-        mPlayer?.setMediaSource(source)
-        mPlayer?.prepare()
-        if (position > 0L) mPlayer?.seekTo(position)
-        if (wasPlaying) mPlayer?.play()
+        player.setMediaSource(source)
+        player.prepare()
+        if (position > 0L) player.seekTo(position)
+        if (wasPlaying) player.play()
         bufferingDetector.reset()
         val toHost = currentVideoHost()
         logger.warn {
@@ -434,6 +491,8 @@ class ExoMediaPlayer(
             tryRecoverBehindLiveWindow(error)
             return
         }
+        // HTTPS 证书过期/校验失败时优先降级为 HTTP 重试（兼容老系统根证书库）
+        if (hasSslHandshakeCause(error) && tryDowngradeToHttp(error)) return
         // 播放失败先尝试下一个候选地址；候选耗尽或次数用尽才把错误抛给上层
         if (trySwitchToNextCdn("播放失败")) return
         mPlayerEventListener?.onError(error)
